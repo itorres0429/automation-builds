@@ -1,0 +1,636 @@
+{
+  "name": "Ironline - Job intake",
+  "description": "Turns each Ironline call-intake submission into a Softr job with linked services, a crew-calendar event (Eastern) and a confirmation email to the contact.",
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "America/New_York"
+  },
+  "nodes": [
+    {
+      "id": "cc22fe90-c1b2-588c-beec-7b86274c3cdb",
+      "name": "New job form submitted",
+      "type": "n8n-nodes-fillout.filloutTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "form": "YOUR_FILLOUT_JOB_FORM_ID"
+      }
+    },
+    {
+      "id": "3621d59f-1acf-5b61-842b-d4595c476c0e",
+      "name": "Find contractor",
+      "type": "n8n-nodes-softr.softr",
+      "typeVersion": 1,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "resource": "database",
+        "operation": "getMany",
+        "databaseId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_SOFTR_DATABASE_ID"
+        },
+        "tableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_CONTRACTORS_TABLE_ID"
+        },
+        "filter": {
+          "condition": {
+            "operator": "AND",
+            "conditions": {
+              "condition": [
+                {
+                  "leftSide": "YOUR_CONTRACTORS_NAME_FIELD",
+                  "operator": "IS",
+                  "rightSide": "={{ Object.values($json.questions).find(q => q.name === 'Contractor').value }}"
+                }
+              ]
+            }
+          }
+        },
+        "paging": {
+          "offset": 0,
+          "limit": 1
+        }
+      }
+    },
+    {
+      "id": "3d47afe9-c56c-5cde-82ee-970ded4892f8",
+      "name": "Prepare job",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Turns one Fillout call into everything the later steps need:\n// the job's fields, one entry per service (only its own fields), and the text\n// for the calendar event and the confirmation email.\nconst form = $('New job form submitted').first().json;\nconst q = Object.fromEntries(Object.values(form.questions).map(x => [x.name, x.value]));\nconst contractor = $input.first().json;\n\nconst a = q['Job site address'] || {};\nconst address = [a.address, a.city, [a.state, a.zipCode].filter(Boolean).join(' ')]\n  .filter(Boolean).join(', ');\n\nconst start = DateTime.fromISO(q['Start date and time'], { zone: 'utc' });\nconst hours = Number(q['Estimated hours']);\nconst end = start.plus({ hours });\nconst ET = 'America/New_York';\n\n// Form question name -> Job Services field ID\nconst FIELD_IDS = {\n  'Hole diameter (in)': 'YOUR_JOB_SERVICES_HOLE_DIAMETER_FIELD',\n  'Depth (in)': 'YOUR_JOB_SERVICES_DEPTH_FIELD',\n  'Number of holes': 'YOUR_JOB_SERVICES_NUMBER_OF_HOLES_FIELD',\n  'Core material': 'YOUR_JOB_SERVICES_CORE_MATERIAL_FIELD',\n  'Seal needed': 'YOUR_JOB_SERVICES_SEAL_NEEDED_FIELD',\n  'Pipe outside diameter (in)': 'YOUR_JOB_SERVICES_PIPE_OUTSIDE_DIAMETER_FIELD',\n  'Wall thickness (in)': 'YOUR_JOB_SERVICES_WALL_THICKNESS_FIELD',\n  'Opening width (in)': 'YOUR_JOB_SERVICES_OPENING_WIDTH_FIELD',\n  'Opening height (in)': 'YOUR_JOB_SERVICES_OPENING_HEIGHT_FIELD',\n  'Wall material': 'YOUR_JOB_SERVICES_WALL_MATERIAL_FIELD',\n  'Cut depth (in)': 'YOUR_JOB_SERVICES_CUT_DEPTH_FIELD',\n  'Linear feet': 'YOUR_JOB_SERVICES_LINEAR_FEET_FIELD',\n  'Scan area (sq ft)': 'YOUR_JOB_SERVICES_SCAN_AREA_FIELD',\n};\n\nconst services = q['Services'].map(entry => {\n  const s = Object.fromEntries(entry.questions.map(x => [x.name, x.value]));\n  const type = s['Service type'];\n  const label = {\n    'Core drilling': `${s['Hole diameter (in)']}\" Core x${s['Number of holes']}`,\n    'Wall sawing': `${s['Opening width (in)']}\"x${s['Opening height (in)']}\" Wall Opening`,\n    'Slab sawing': `${s['Linear feet']} ft Slab Cut`,\n    'GPR scan': `${s['Scan area (sq ft)']} sq ft GPR Scan`,\n  }[type] || type;\n\n  const fields = {};\n  const details = [];\n  for (const [name, id] of Object.entries(FIELD_IDS)) {\n    const v = s[name];\n    if (v === null || v === undefined || v === '') continue;\n    fields[id] = id === 'YOUR_JOB_SERVICES_SEAL_NEEDED_FIELD' ? String(v).toLowerCase() === 'yes' : v;\n    details.push(`${name}: ${v}`);\n  }\n  return { type, label, fields, details: details.join(', ') };\n});\n\nconst servicesText = services.map(s => `- ${s.label} (${s.type}): ${s.details}`).join('\\n');\n\nreturn [{\n  json: {\n    contractorId: contractor.id,\n    contractorName: q['Contractor'],\n    jobName: `${services.map(s => s.label).join(' & ')} - ${q['Contractor']}`,\n    contactName: q['Contact name'],\n    contactPhone: q['Contact phone'],\n    contactEmail: q['Contact email'],\n    address,\n    hours,\n    notes: q['Notes'] || '',\n    startUtc: start.toISO(),\n    endUtc: end.toISO(),\n    startEastern: start.setZone(ET).toISO(),\n    endEastern: end.setZone(ET).toISO(),\n    whenText: `${start.setZone(ET).toFormat(\"cccc, LLLL d, yyyy, h:mm a\")} to ${end.setZone(ET).toFormat('h:mm a')} ET`,\n    servicesText,\n    services,\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "be68dc20-99f5-5fd7-bad3-02155ebb4931",
+      "name": "Create job",
+      "type": "n8n-nodes-softr.softr",
+      "typeVersion": 1,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "resource": "database",
+        "operation": "create",
+        "databaseId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_SOFTR_DATABASE_ID"
+        },
+        "tableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_JOBS_TABLE_ID"
+        },
+        "fields": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "YOUR_JOBS_JOB_NAME_FIELD": "={{ $json.jobName }}",
+            "YOUR_JOBS_CONTRACTOR_FIELD": "={{ $json.contractorId }}",
+            "YOUR_JOBS_CONTACT_NAME_FIELD": "={{ $json.contactName }}",
+            "YOUR_JOBS_CONTACT_PHONE_FIELD": "={{ $json.contactPhone }}",
+            "YOUR_JOBS_CONTACT_EMAIL_FIELD": "={{ $json.contactEmail }}",
+            "YOUR_JOBS_SITE_ADDRESS_FIELD": "={{ $json.address }}",
+            "YOUR_JOBS_START_TIME_FIELD": "={{ $json.startUtc }}",
+            "YOUR_JOBS_ESTIMATED_HOURS_FIELD": "={{ $json.hours }}",
+            "YOUR_JOBS_END_TIME_FIELD": "={{ $json.endUtc }}",
+            "YOUR_JOBS_NOTES_FIELD": "={{ $json.notes }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "YOUR_JOBS_JOB_NAME_FIELD",
+              "displayName": "Job Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOBS_CONTRACTOR_FIELD",
+              "displayName": "Contractor",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOBS_CONTACT_NAME_FIELD",
+              "displayName": "Contact Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOBS_CONTACT_PHONE_FIELD",
+              "displayName": "Contact Phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOBS_CONTACT_EMAIL_FIELD",
+              "displayName": "Contact Email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOBS_SITE_ADDRESS_FIELD",
+              "displayName": "Site Address",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOBS_START_TIME_FIELD",
+              "displayName": "Start Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOBS_ESTIMATED_HOURS_FIELD",
+              "displayName": "Estimated Hours",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOBS_END_TIME_FIELD",
+              "displayName": "End Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOBS_NOTES_FIELD",
+              "displayName": "Notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "07231779-26f9-5f61-a796-eab8ca4509d6",
+      "name": "One item per service",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// One item per service, from Prepare job (Create job's output doesn't carry them)\nreturn $('Prepare job').first().json.services.map(s => ({ json: s }));"
+      }
+    },
+    {
+      "id": "8d9c9401-3b77-5364-8672-8049a4937d1b",
+      "name": "Create job service",
+      "type": "n8n-nodes-softr.softr",
+      "typeVersion": 1,
+      "position": [
+        1200,
+        0
+      ],
+      "parameters": {
+        "resource": "database",
+        "operation": "create",
+        "databaseId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_SOFTR_DATABASE_ID"
+        },
+        "tableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_JOB_SERVICES_TABLE_ID"
+        },
+        "fields": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "YOUR_JOB_SERVICES_SERVICE_FIELD": "={{ $json.label }}",
+            "YOUR_JOB_SERVICES_JOB_FIELD": "={{ $('Create job').first().json.id }}",
+            "YOUR_JOB_SERVICES_SERVICE_TYPE_FIELD": "={{ $json.type }}",
+            "YOUR_JOB_SERVICES_HOLE_DIAMETER_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_HOLE_DIAMETER_FIELD'] }}",
+            "YOUR_JOB_SERVICES_DEPTH_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_DEPTH_FIELD'] }}",
+            "YOUR_JOB_SERVICES_NUMBER_OF_HOLES_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_NUMBER_OF_HOLES_FIELD'] }}",
+            "YOUR_JOB_SERVICES_CORE_MATERIAL_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_CORE_MATERIAL_FIELD'] }}",
+            "YOUR_JOB_SERVICES_SEAL_NEEDED_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_SEAL_NEEDED_FIELD'] }}",
+            "YOUR_JOB_SERVICES_PIPE_OUTSIDE_DIAMETER_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_PIPE_OUTSIDE_DIAMETER_FIELD'] }}",
+            "YOUR_JOB_SERVICES_WALL_THICKNESS_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_WALL_THICKNESS_FIELD'] }}",
+            "YOUR_JOB_SERVICES_OPENING_WIDTH_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_OPENING_WIDTH_FIELD'] }}",
+            "YOUR_JOB_SERVICES_OPENING_HEIGHT_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_OPENING_HEIGHT_FIELD'] }}",
+            "YOUR_JOB_SERVICES_WALL_MATERIAL_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_WALL_MATERIAL_FIELD'] }}",
+            "YOUR_JOB_SERVICES_CUT_DEPTH_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_CUT_DEPTH_FIELD'] }}",
+            "YOUR_JOB_SERVICES_LINEAR_FEET_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_LINEAR_FEET_FIELD'] }}",
+            "YOUR_JOB_SERVICES_SCAN_AREA_FIELD": "={{ $json.fields['YOUR_JOB_SERVICES_SCAN_AREA_FIELD'] }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "YOUR_JOB_SERVICES_SERVICE_FIELD",
+              "displayName": "Service",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_JOB_FIELD",
+              "displayName": "Job",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_SERVICE_TYPE_FIELD",
+              "displayName": "Service Type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_HOLE_DIAMETER_FIELD",
+              "displayName": "Hole Diameter",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_DEPTH_FIELD",
+              "displayName": "Depth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_NUMBER_OF_HOLES_FIELD",
+              "displayName": "Number of Holes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_CORE_MATERIAL_FIELD",
+              "displayName": "Core Material",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_SEAL_NEEDED_FIELD",
+              "displayName": "Seal Needed",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_PIPE_OUTSIDE_DIAMETER_FIELD",
+              "displayName": "Pipe Outside Diameter",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_WALL_THICKNESS_FIELD",
+              "displayName": "Wall Thickness",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_OPENING_WIDTH_FIELD",
+              "displayName": "Opening Width",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_OPENING_HEIGHT_FIELD",
+              "displayName": "Opening Height",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_WALL_MATERIAL_FIELD",
+              "displayName": "Wall Material",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_CUT_DEPTH_FIELD",
+              "displayName": "Cut Depth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_LINEAR_FEET_FIELD",
+              "displayName": "Linear Feet",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "YOUR_JOB_SERVICES_SCAN_AREA_FIELD",
+              "displayName": "Scan Area",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "3dd7d81e-f340-5aa6-a3a7-9306addc0a1c",
+      "name": "Create crew calendar event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.4,
+      "position": [
+        1440,
+        0
+      ],
+      "parameters": {
+        "resource": "event",
+        "operation": "create",
+        "calendar": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_CREW_CALENDAR_ID"
+        },
+        "start": "={{ $('Prepare job').first().json.startEastern }}",
+        "end": "={{ $('Prepare job').first().json.endEastern }}",
+        "useDefaultReminders": true,
+        "additionalFields": {
+          "summary": "={{ $('Create job').first().json['Job ID'] }} · {{ $('Prepare job').first().json.jobName }}",
+          "location": "={{ $('Prepare job').first().json.address }}",
+          "description": "=Contractor: {{ $('Prepare job').first().json.contractorName }}\nSite: {{ $('Prepare job').first().json.address }}\nContact: {{ $('Prepare job').first().json.contactName }}, {{ $('Prepare job').first().json.contactPhone }}, {{ $('Prepare job').first().json.contactEmail }}\nEstimated hours: {{ $('Prepare job').first().json.hours }}\n\nServices:\n{{ $('Prepare job').first().json.servicesText }}\n\nNotes: {{ $('Prepare job').first().json.notes }}"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "561ed2b5-c1e4-5226-a8d5-f0aa51c1f06e",
+      "name": "Save event link on job",
+      "type": "n8n-nodes-softr.softr",
+      "typeVersion": 1,
+      "position": [
+        1680,
+        0
+      ],
+      "parameters": {
+        "resource": "database",
+        "operation": "update",
+        "databaseId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_SOFTR_DATABASE_ID"
+        },
+        "tableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_JOBS_TABLE_ID"
+        },
+        "recordId": "={{ $('Create job').first().json.id }}",
+        "fields": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "YOUR_JOBS_CALENDAR_EVENT_FIELD": "={{ $('Create crew calendar event').first().json.htmlLink }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "YOUR_JOBS_CALENDAR_EVENT_FIELD",
+              "displayName": "Calendar Event",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "c09fa568-fea3-56f2-ad95-daf38532622a",
+      "name": "Email confirmation to contact",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1920,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $('Prepare job').first().json.contactEmail }}",
+        "subject": "=Ironline job {{ $('Create job').first().json['Job ID'] }} confirmed for {{ DateTime.fromISO($('Prepare job').first().json.startEastern, { setZone: true }).toFormat('LLL d') }}",
+        "emailType": "text",
+        "message": "=Hi {{ $('Prepare job').first().json.contactName }},\n\nThanks for booking with Ironline Cutting & Coring. Your job is confirmed.\n\nJob ID: {{ $('Create job').first().json['Job ID'] }}\nWhen: {{ $('Prepare job').first().json.whenText }}\nWhere: {{ $('Prepare job').first().json.address }}\n\nServices:\n{{ $('Prepare job').first().json.servicesText }}\n\nIf anything changes, reply to this email or call the office.\n\nIronline Cutting & Coring",
+        "options": {
+          "appendAttribution": false,
+          "senderName": "Ironline Cutting & Coring"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "New job form submitted": {
+      "main": [
+        [
+          {
+            "node": "Find contractor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find contractor": {
+      "main": [
+        [
+          {
+            "node": "Prepare job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare job": {
+      "main": [
+        [
+          {
+            "node": "Create job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create job": {
+      "main": [
+        [
+          {
+            "node": "One item per service",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One item per service": {
+      "main": [
+        [
+          {
+            "node": "Create job service",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create job service": {
+      "main": [
+        [
+          {
+            "node": "Create crew calendar event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create crew calendar event": {
+      "main": [
+        [
+          {
+            "node": "Save event link on job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save event link on job": {
+      "main": [
+        [
+          {
+            "node": "Email confirmation to contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
